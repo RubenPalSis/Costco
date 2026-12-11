@@ -86,6 +86,10 @@ async function saveMessage(db: D1Database, message: Message) {
       )
       .bind(message.id, message.date, hash),
   );
+  statements.push(
+    db.prepare(`INSERT INTO application_settings(key,value) VALUES ('prices_revision',?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(crypto.randomUUID()),
+  );
   await db.batch(statements);
   return true;
 }
@@ -105,7 +109,7 @@ async function withLock<T>(
     )
     .bind(source, owner, now + 180000, now)
     .run();
-  if (!claim.meta.changes) return { skipped: true };
+  if (!claim.meta.changes) return { skipped: true, reason: "busy" } as const;
   try {
     return await action();
   } finally {
@@ -115,38 +119,66 @@ async function withLock<T>(
       .run();
   }
 }
-export function syncTelegram(
-  env: Env,
-  importHistory = false,
-  fixture?: Response,
-) {
-  return withLock(env.DB, "telegram", () =>
-    ingestTelegram(env, importHistory, fixture),
-  );
-}
-async function ingestTelegram(
-  env: Env,
-  importHistory = false,
-  fixture?: Response,
-) {
-  if (!fixture && !(await sourceEnabled(env, "telegram")))
-    throw new Error("La fuente Telegram está desactivada");
-  const source = importHistory ? "telegram-history" : "telegram";
-  const state = await env.DB.prepare(
-    "SELECT cursor,failures,next_attempt FROM sync_state WHERE source=?",
+function readSyncState(db: D1Database, source: string) {
+  return db.prepare(
+    "SELECT cursor,failures,next_attempt,last_success FROM sync_state WHERE source=?",
   )
     .bind(source)
     .first<{
       cursor: number | null;
       failures: number;
       next_attempt: string | null;
+      last_success: string | null;
     }>();
-  if (
-    !fixture &&
-    state?.next_attempt &&
-    Date.parse(state.next_attempt) > Date.now()
-  )
-    return { skipped: true };
+}
+
+function syncDelay(
+  env: Env,
+  state: Awaited<ReturnType<typeof readSyncState>>,
+  publicRefresh: boolean,
+) {
+  const now = Date.now();
+  if (state?.next_attempt && Date.parse(state.next_attempt) > now)
+    return { skipped: true, reason: "backoff" } as const;
+  if (publicRefresh && state?.last_success) {
+    const cooldown = env.DEGRADED_MODE === "true" ? 3_600_000 : 120_000;
+    const remaining = Date.parse(state.last_success) + cooldown - now;
+    if (remaining > 0) {
+      return { skipped: true, reason: "recent", retryAfter: Math.ceil(remaining / 1000) } as const;
+    }
+  }
+}
+
+export async function syncTelegram(
+  env: Env,
+  importHistory = false,
+  fixture?: Response,
+  publicRefresh = false,
+) {
+  // Avoid writing a lock on every click during cooldown, then check again
+  // under the lock so concurrent requests cannot both access the source.
+  if (publicRefresh) {
+    const skip = syncDelay(env, await readSyncState(env.DB, "telegram"), true);
+    if (skip) return skip;
+  }
+  return withLock(env.DB, "telegram", () =>
+    ingestTelegram(env, importHistory, fixture, publicRefresh),
+  );
+}
+async function ingestTelegram(
+  env: Env,
+  importHistory = false,
+  fixture?: Response,
+  publicRefresh = false,
+) {
+  if (!fixture && !(await sourceEnabled(env, "telegram")))
+    throw new Error("La fuente Telegram está desactivada");
+  const source = importHistory ? "telegram-history" : "telegram";
+  const state = await readSyncState(env.DB, source);
+  if (!fixture) {
+    const skip = syncDelay(env, state, publicRefresh);
+    if (skip) return skip;
+  }
   if (importHistory && state?.cursor === 0) return { exhausted: true };
   let retry = 0;
   try {
@@ -228,6 +260,14 @@ async function ingestTelegram(
     throw error;
   }
 }
+export async function priceRevision(db: D1Database) {
+  const row = await db.prepare(`SELECT
+    (SELECT value FROM application_settings WHERE key='prices_revision') AS revision,
+    (SELECT last_success FROM sync_state WHERE source='telegram') AS checked_at`)
+    .first<{ revision: string | null; checked_at: string | null }>();
+  return { revision: row?.revision ?? null, checkedAt: row?.checked_at ?? null };
+}
+
 export async function log(db: D1Database, source: string, result: string) {
   await db
     .prepare("INSERT INTO synchronization_logs(source,result) VALUES (?,?)")

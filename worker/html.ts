@@ -148,7 +148,7 @@ export async function publicPage(request: Request, env: Env) {
   headers.delete("etag");
   headers.set(
     "Cache-Control",
-    "public, max-age=120, stale-while-revalidate=300",
+    path === "/" ? "no-cache" : "public, max-age=120, stale-while-revalidate=300",
   );
   if (!env.PUBLIC_URL || path === "/favoritos")
     headers.set("X-Robots-Tag", "noindex");
