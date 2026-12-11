@@ -218,3 +218,38 @@ test("paginas de hasta diez cambios y vuelve a la primera al filtrar", async ({
     page.getByRole("contentinfo").getByRole("link", { name: "zetaweb.es" }),
   ).toHaveAttribute("href", "https://zetaweb.es/");
 });
+
+test("una visita comprueba los precios y otra recibe el cambio sin recargar", async ({ page, browser }) => {
+  const otherContext = await browser.newContext({ serviceWorkers: "block" });
+  try {
+    const observer = await otherContext.newPage();
+    let revision = "before";
+    let amount = 1200;
+    for (const visitor of [page, observer]) {
+      await visitor.route("**/api/v1/stations*", (route) =>
+        route.fulfill({ json: { data: [station] } }));
+      await visitor.route("**/api/v1/prices", (route) =>
+        route.fulfill({ json: { data: [{ ...price, price: amount }] } }));
+      await visitor.route("**/api/v1/prices/revision", (route) =>
+        route.fulfill({ json: { data: { revision, checkedAt: null } } }));
+    }
+    await page.route("**/api/v1/prices/refresh", (route) => {
+      expect(route.request().method()).toBe("POST");
+      revision = "after";
+      amount = 1299;
+      return route.fulfill({ json: { data: { status: "updated", revision, checkedAt: null } } });
+    });
+    await observer.clock.install();
+    await Promise.all([page.goto("/"), observer.goto("http://127.0.0.1:4173/")]);
+    for (const visitor of [page, observer])
+      await expect(visitor.getByRole("article").getByText("1,200")).toBeVisible();
+
+    await page.getByRole("button", { name: "Actualizar precios" }).click();
+    await expect(page.getByText("Precios actualizados para todos.")).toBeVisible();
+    await expect(page.getByRole("article").getByText("1,299")).toBeVisible();
+    await observer.clock.runFor(45000);
+    await expect(observer.getByRole("article").getByText("1,299")).toBeVisible();
+  } finally {
+    await otherContext.close();
+  }
+});

@@ -1,6 +1,6 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Fuel, Heart, Menu, Moon, Sun } from "lucide-react";
+import { Fuel, Heart, Menu, Moon, RefreshCw, Sun } from "lucide-react";
 import {
   api,
   brand,
@@ -102,6 +102,16 @@ function Empty({ children }: { children: ReactNode }) {
 function Loading() {
   return <div className="skeleton" role="status" aria-label="Cargando datos" />;
 }
+type PriceRevision = { revision: string | null; checkedAt: string | null };
+type RefreshStatus = "updated" | "unchanged" | "recent" | "busy" | "backoff";
+const refreshMessages: Record<RefreshStatus, string> = {
+  updated: "Precios actualizados para todos.",
+  unchanged: "No hay precios nuevos en la fuente.",
+  recent: "Ya se han comprobado hace poco. Se muestran los datos compartidos.",
+  busy: "Ya hay una actualización en curso. Los precios se renovarán al terminar.",
+  backoff: "La fuente no está disponible ahora. Se muestran los últimos precios.",
+};
+
 function App() {
   const path = location.pathname.replace(/\/$/, "") || "/";
   const [stations, setStations] = useState<Station[]>([]),
@@ -109,6 +119,10 @@ function App() {
   const [loading, setLoading] = useState(true),
     [error, setError] = useState(""),
     [menu, setMenu] = useState(false);
+  const [version, setVersion] = useState<PriceRevision>();
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState("");
+  const refreshPrices = useRef<((force?: boolean) => Promise<void>) | null>(null);
   const [favorites, setFavorites] = useState(readFavorites);
   const [theme, setTheme] = useState(
     () =>
@@ -124,33 +138,84 @@ function App() {
   }, [favorites]);
   useEffect(() => {
     let active = true;
-    async function refresh() {
-      if (document.hidden) return;
-      try {
-        const [s, p] = await Promise.all([
-          api<{ data: Station[] }>("/stations"),
-          api<{ data: Price[] }>("/prices"),
-        ]);
-        if (active) {
-          setStations(s.data);
-          setPrices(p.data);
-          setError("");
+    let inFlight: Promise<void> | null = null;
+    let lastLoad = 0;
+    let revision: string | null = null;
+
+    async function refresh(force = false) {
+      if (!active || (!force && document.hidden)) return;
+      if (inFlight) {
+        if (!force) return;
+        await inFlight;
+        return refresh(force);
+      }
+      const task = (async () => {
+        try {
+          const state = await api<{ data: PriceRevision }>("/prices/revision", {
+            cache: "no-store",
+            signal: AbortSignal.timeout?.(6000),
+          }).then((result) => {
+            const data = result.data;
+            return data && !Array.isArray(data) && "revision" in data ? data : null;
+          }, () => null);
+          if (!active) return;
+          if (state) setVersion(state);
+          if (!force && lastLoad && Date.now() - lastLoad < 180000 &&
+              (!state || state.revision === revision)) return;
+          const [s, p] = await Promise.all([
+            api<{ data: Station[] }>("/stations" + (state?.revision ?
+                "?v=" + encodeURIComponent(state.revision) : "")),
+            api<{ data: Price[] }>("/prices", { cache: "no-cache" }),
+          ]);
+          if (active) {
+            revision = state?.revision ?? null;
+            lastLoad = Date.now();
+            setStations(s.data);
+            setPrices(p.data);
+            setError("");
+          }
+        } catch (e) {
+          if (active) setError((e as Error).message);
+        } finally {
+          if (active) setLoading(false);
         }
-      } catch (e) {
-        if (active) setError((e as Error).message);
+      })();
+      inFlight = task;
+      try {
+        await task;
       } finally {
-        if (active) setLoading(false);
+        if (inFlight === task) inFlight = null;
       }
     }
-    void refresh();
-    const interval = setInterval(refresh, 180000);
-    document.addEventListener("visibilitychange", refresh);
+    const check = () => void refresh();
+    refreshPrices.current = refresh;
+    check();
+    const interval = setInterval(check, 45000);
+    document.addEventListener("visibilitychange", check);
     return () => {
       active = false;
+      refreshPrices.current = null;
       clearInterval(interval);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", check);
     };
   }, []);
+  async function syncPrices() {
+    if (syncing) return;
+    setSyncing(true);
+    setSyncMessage("");
+    try {
+      const result = await api<{ data: PriceRevision & { status: RefreshStatus } }>(
+        "/prices/refresh",
+        { method: "POST", cache: "no-store", signal: AbortSignal.timeout?.(18000) },
+      );
+      await refreshPrices.current?.(true);
+      setSyncMessage(refreshMessages[result.data.status] ?? "No se pudo confirmar la actualización.");
+    } catch (e) {
+      setSyncMessage((e as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  }
   const toggle = (slug: string) =>
     setFavorites((current) =>
       current.includes(slug)
@@ -188,6 +253,19 @@ function App() {
         favorites={favorites}
         toggle={toggle}
         loading={loading}
+        refreshControls={
+          <div className="shared-refresh">
+            <button type="button" className="button primary"
+              disabled={syncing} onClick={() => void syncPrices()}>
+              <RefreshCw size={17} aria-hidden="true" />
+              {syncing ? "Comprobando precios…" : "Actualizar precios"}
+            </button>
+            {version?.checkedAt && (
+              <small>Fuente consultada: <time dateTime={version.checkedAt}>{stamp(version.checkedAt)}</time></small>
+            )}
+            <span className="refresh-message" role="status">{syncMessage}</span>
+          </div>
+        }
       />
     );
   else if (path === "/historico")
@@ -201,7 +279,7 @@ function App() {
           }
           description="Consulta cuándo cambió el precio de cada combustible."
         />
-        <History stations={stations} favorites={favorites} toggle={toggle} />
+        <History stations={stations} favorites={favorites} toggle={toggle} revision={version?.revision} />
       </>
     );
   else if (path === "/calculadora")
@@ -346,16 +424,21 @@ function CurrentPrices({
   favorites,
   toggle,
   loading,
+  refreshControls,
 }: {
   stations: Station[];
   prices: Price[];
   favorites: string[];
   toggle: (slug: string) => void;
   loading: boolean;
+  refreshControls: ReactNode;
 }) {
   return (
     <>
-      <Heading label="Costco España" title="Precios por estación" />
+      <div className="price-heading">
+        <Heading label="Costco España" title="Precios por estación" />
+        {refreshControls}
+      </div>
       {loading ? (
         <Loading />
       ) : stations.length ? (
@@ -478,9 +561,11 @@ function History({
   stations,
   favorites,
   toggle,
+  revision,
 }: {
   stations: Station[];
   favorites: string[];
+  revision?: string | null;
   toggle: (slug: string) => void;
 }) {
   const [station, setStation] = useState(initialStation()),
@@ -544,7 +629,7 @@ function History({
         if (days === "custom") query.set("to", end);
         const result = await api<Series>(
           "/prices/history?" + query.toString(),
-          { signal: controller.signal },
+          { signal: controller.signal, cache: "no-cache" },
         );
         if (!controller.signal.aborted)
           setSeries({
@@ -562,7 +647,7 @@ function History({
     }
     void load();
     return () => controller.abort();
-  }, [selected, fuel, source, days, start, end]);
+  }, [selected, fuel, source, days, start, end, revision]);
   const main = series[selected];
   const rows = main?.data ?? [];
   const total = main?.summary?.changes ?? rows.length;

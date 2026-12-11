@@ -2,9 +2,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare, Response as OutboundResponse } from "miniflare";
 
 let runtime: Miniflare;
+let telegramCalls = 0;
+let telegramStatus = 200;
 const origin = "http://localhost";
 const credentials = {
   authorization: "Bearer localtestingauthorizationonly123456",
@@ -62,7 +64,18 @@ beforeAll(async () => {
     script: outputFiles[0].text,
     d1Databases: ["DB"],
     compatibilityDate: "2026-07-30",
+    outboundService: (request: { url: string }) => {
+      expect(request.url).toBe("https://t.me/s/costco_gasolineras");
+      telegramCalls++;
+      return new OutboundResponse(
+        page("⛽ Gas95 E5 Plus · 1.299 €")
+          .replace("costco_gasolineras/100", "costco_gasolineras/101")
+          .replace("2026-11-24T08:00:00Z", "2026-11-25T08:00:00Z"),
+        { status: telegramStatus },
+      );
+    },
     bindings: {
+      TELEGRAM_ENABLED: "true",
       ADMIN_TOKEN: credentials.authorization.slice(7),
       VAPID_PUBLIC_KEY: sender.publicKey,
       VAPID_PRIVATE_KEY: sender.privateKey,
@@ -137,6 +150,50 @@ describe("Worker y D1", () => {
         })
       ).status,
     ).toBe(200);
+  });
+  it("una actualización pública cambia los precios para todos sin duplicar la consulta", async () => {
+    const endpoint = origin + "/api/v1/prices";
+    const readRevision = () => runtime.dispatchFetch(endpoint + "/revision");
+    const refresh = (requestOrigin = origin) =>
+      runtime.dispatchFetch(endpoint + "/refresh", {
+        method: "POST",
+        headers: { origin: requestOrigin },
+      });
+    const first = await readRevision();
+    expect(first.headers.get("cache-control")).toBe("no-store");
+    type Payload = { data: { revision: string | null; checkedAt: string | null; status?: string } };
+    const previous = (await first.json() as Payload).data.revision;
+    expect((await refresh("https://other.invalid")).status).toBe(403);
+    expect(telegramCalls).toBe(0);
+    const results = await Promise.all([refresh(), refresh()]);
+    const statuses = await Promise.all(results.map(async (response) =>
+      (await response.json() as Payload).data?.status,
+    ));
+    expect(statuses).toContain("updated");
+    expect(statuses.some((status) => status === "busy" || status === "recent")).toBe(true);
+    expect(telegramCalls).toBe(1);
+
+    const otherVisitor = await runtime.dispatchFetch(endpoint);
+    expect(otherVisitor.headers.get("cache-control")).toBe("no-cache");
+    expect(await otherVisitor.json()).toMatchObject({
+      data: [{ station: "getafe", price: 1299 }],
+    });
+    const { data: revision } = await (await readRevision()).json() as Payload;
+    expect(revision.revision).not.toBe(previous);
+    expect(revision.checkedAt).toBeTruthy();
+    expect(await (await refresh()).json()).toMatchObject({ data: { status: "recent" } });
+    expect(telegramCalls).toBe(1);
+
+    const db = await runtime.getD1Database("DB");
+    await db.prepare("UPDATE sync_state SET last_success=? WHERE source='telegram'")
+      .bind(new Date(Date.now() - 3 * 60_000).toISOString()).run();
+    telegramStatus = 503;
+    expect((await refresh()).status).toBe(503);
+    expect(await (await refresh()).json()).toMatchObject({ data: { status: "backoff" } });
+    expect(telegramCalls).toBe(2);
+    expect((await (await readRevision()).json() as Payload).data.revision).toBe(revision.revision);
+    await db.prepare("DELETE FROM sync_state WHERE source='telegram'").run();
+    telegramStatus = 200;
   });
   it("no publica la URL del canal en la API", async () => {
     const sources = await runtime.dispatchFetch(origin + "/api/v1/sources");

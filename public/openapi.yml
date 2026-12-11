@@ -64,6 +64,18 @@ paths:
           "200": { $ref: "#/components/responses/Data" },
           "304": { description: Sin cambios },
         }
+  /prices/revision:
+    get:
+      summary: Revisión compartida y hora de la última consulta a la fuente
+      responses: { "200": { $ref: "#/components/responses/Data" } }
+  /prices/refresh:
+    post:
+      summary: Comprueba la fuente configurada y actualiza los precios para todos
+      security: []
+      responses:
+        "200": { description: Actualizado, sin cambios, comprobado recientemente, en curso o en espera de la fuente }
+        "403": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
   /prices/history:
     get:
       summary: Cambios de precio en el rango seleccionado

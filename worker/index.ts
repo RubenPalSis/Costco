@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { digest, syncTelegram, sourceEnabled, type Env } from "./sync";
+import { digest, priceRevision, syncTelegram, sourceEnabled, type Env } from "./sync";
 import { pushEndpoint, sendAlerts } from "./push";
 import { hasPublicPage, indexablePaths, publicPage } from "./html";
 import { adminConfig } from "./admin";
@@ -33,6 +33,7 @@ api.use("*", async (c, next) => {
   if (
     c.req.method !== "GET" ||
     /\/(admin|alerts|push)(\/|$)/.test(c.req.path) ||
+    c.req.path === "/api/v1/prices/revision" ||
     c.res.status !== 200
   ) {
     c.header("Cache-Control", "no-store");
@@ -42,9 +43,11 @@ api.use("*", async (c, next) => {
   const tag = '"' + (await digest(content)) + '"';
   c.header(
     "Cache-Control",
-    c.env.DEGRADED_MODE === "true"
-      ? "public, max-age=900, stale-while-revalidate=600"
-      : "public, max-age=120, stale-while-revalidate=300",
+    c.req.path === "/api/v1/prices"
+      ? "no-cache"
+      : c.env.DEGRADED_MODE === "true"
+        ? "public, max-age=900, stale-while-revalidate=600"
+        : "public, max-age=120, stale-while-revalidate=300",
   );
   c.header("ETag", tag);
   if (c.req.header("if-none-match") === tag)
@@ -80,6 +83,33 @@ api.get("/prices", async (c) =>
     ).results,
   }),
 );
+api.get("/prices/revision", async (c) =>
+  c.json({ data: await priceRevision(c.env.DB) }),
+);
+
+api.post("/prices/refresh", async (c) => {
+  // Pages reenvía al Worker conservando el Origin del dominio público.
+  const allowed = [new URL(c.req.url).origin, "https://costgas.zetaweb.es", c.env.PUBLIC_URL];
+  const origin = c.req.header("origin");
+  if (!origin || !allowed.includes(origin)) {
+    return c.json(bad("Abre CostGas para actualizar los precios"), 403);
+  }
+  if (!(await sourceEnabled(c.env, "telegram"))) {
+    return c.json(bad("La fuente de precios está desactivada"), 503);
+  }
+  try {
+    const result = await syncTelegram(c.env, false, undefined, true);
+    if ("retryAfter" in result && result.retryAfter) {
+      c.header("Retry-After", String(result.retryAfter));
+    }
+    const status = "reason" in result ? result.reason :
+      ((result.changed ?? 0) > 0 ? "updated" : "unchanged");
+    return c.json({ data: { status, ...await priceRevision(c.env.DB) } });
+  } catch {
+    return c.json(bad("No se pudo consultar la fuente. Se conservan los últimos precios"), 503);
+  }
+});
+
 api.get("/prices/history", async (c) => {
   const station = c.req.query("station") ?? "",
     fuel = c.req.query("fuel") ?? "",
@@ -483,12 +513,13 @@ export default {
       pagePath === "/historico" ? url.searchParams.get("station") : null;
     const cacheable =
       request.method === "GET" &&
+      pagePath !== "/" &&
       !request.headers.has("authorization") &&
       (publicHtml
         ? !historyStation || key.test(historyStation)
         : !url.search) &&
       (publicHtml ||
-        /^\/api\/v1\/(stations(?:\/[a-z0-9-]+)?|prices|status|sources)$/.test(
+        /^\/api\/v1\/(stations(?:\/[a-z0-9-]+)?|status|sources)$/.test(
           url.pathname,
         ));
     const cacheKey = new Request(

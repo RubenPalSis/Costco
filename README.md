@@ -38,6 +38,16 @@ La versión pública se centra en las estaciones Costco. La extracción automát
 
 D1 contiene `stations`, `fuel_types`, `observations`, `telegram_messages`, `data_sources`, `synchronization_logs`, `sync_state`, `users`, `sessions`, `favorites`, `push_subscriptions`, `price_alerts`, `application_settings`, `audit_logs`, `notification_logs`, `station_aliases` y `nearby_prices`. Los precios vigentes y el histórico son vistas SQL. `sync_locks` previene la ejecución simultánea por origen. `official_province_sync` registra coberturas provinciales y `price_corrections` guarda correcciones sobre observaciones originales. Los favoritos se guardan en el dispositivo. La tarea diaria depura sesiones vencidas y registros operativos según sus plazos.
 
+En portada, **Actualizar precios** consulta la fuente habilitada desde el
+Worker y guarda el resultado en la misma D1 para todos. No hace falta
+iniciar sesión y no se permiten precios introducidos por visitantes. La
+comprobación pública usa un bloqueo compartido con el cron y un mínimo de
+dos minutos entre consultas correctas (una hora en modo degradado).
+Respeta la pausa de la fuente y el plazo de espera de Telegram. Las
+pestañas visibles comprueban la revisión compartida cada 45 segundos y al
+volver a primer plano. Una consulta correcta sin publicaciones nuevas no
+cambia la fecha de verificación del precio.
+
 ## Verificación y API
 
 - `npm test` ejecuta lógica de dominio y pruebas del Worker con Miniflare y una D1 local.
